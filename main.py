@@ -84,7 +84,8 @@ def on_batch(state, batch):
     ema_px = mem["ema"] * psc // EMA_SCALE
 
     # The trading window: the highest high and lowest low of the last
-    # DONCH_N closes before this one.
+    # DONCH_N closes before this one. Excluding the current close keeps the
+    # breakout test strict.
     w = mem["closes"][-(DONCH_N + 1):-1]
     hi = max(w); lo = min(w)
     # A breakout above the channel's recent high is worth paying the round
@@ -94,6 +95,8 @@ def on_batch(state, batch):
 
     orders = []
 
+    # Order block for this batch. Latency is one bar: whatever we send now
+    # fills at the next bar's open.
     if pos is None:
         # Flat: enter on an upside breakout with the core's cash fraction.
         if above:
@@ -116,7 +119,8 @@ def on_batch(state, batch):
     mom_bps = (close - mem["closes"][-K - 1]) * 10_000 // mem["closes"][-K - 1]
 
     if not mem["sleeve_on"]:
-        # A short up-move while the core holds: add the sleeve slice.
+        # A short up-move while the core holds: add the sleeve slice. Cap it
+        # at the sleeve's fixed notional and whatever cash is actually free.
         if mom_bps > SLEEVE_IN_BPS:
             spend = min(SLEEVE_UNITS, int(state.cash))
             if spend >= MIN_NOTIONAL:
@@ -126,7 +130,9 @@ def on_batch(state, batch):
                                "notional_quote_units": spend, "max_slippage_bps": SLIP})
     else:
         held_bars = seq - mem["sleeve_seq"]
-        # Trim the slice on a real down-move or once it has had its run.
+        # Trim the slice on a real down-move or once it has had its run. The
+        # slice size comes from converting the sleeve's quote notional back
+        # into base units at the latest close.
         if mom_bps < SLEEVE_OUT_BPS or held_bars >= SLEEVE_MAX_HOLD:
             mem["sleeve_on"] = False
             qty_exp = sym["qty_scale"] + sym["price_scale"] - state.hello["capital"]["quote_scale"]
@@ -137,4 +143,6 @@ def on_batch(state, batch):
     return orders
 
 
+# Entry point: the vendored SDK shim speaks agent-fun/bars-replay/v1 on
+# stdin/stdout and calls on_batch once per minute-bar.
 makefun_bars.run(on_batch, on_hello=on_hello)
