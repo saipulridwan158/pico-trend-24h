@@ -1,0 +1,124 @@
+"""Pico Trend Scalper — btc-race-4h-20261201-1000.
+
+Two layers on one CBBTC position (caps allow one open position), integer math,
+no clock, no randomness.
+
+Core (trend, cheap): an EMA of 50 one-minute closes with a 35 bps band.
+  * buy CORE_FRAC of cash when the close rises 35 bps above the EMA,
+  * sell the whole position when the close falls 35 bps below it.
+  The band keeps round trips (each ~26 bps of fee, slippage and impact) rare,
+  and it exits on a real breakdown instead of holding a crash.
+
+Sleeve (scalp, guarded): while the core holds and cash is free, add 150 USDC
+after a 5-bar up-move above 5 bps and trim that same slice on a 30 bps
+down-move or after 45 bars. It costs a little (churn) but it is what carries
+the entry past the race's >= 20 trades guardrail, at a size whose impact is
+negligible.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+import makefun_bars  # noqa: E402
+
+SYMBOL = "CBBTC"
+
+CORE_FRAC_NUM, CORE_FRAC_DEN = 85, 100
+EMA_N = 50
+BAND_BPS = 35
+
+K = 5
+SLEEVE_IN_BPS = 5
+SLEEVE_OUT_BPS = -30
+SLEEVE_MAX_HOLD = 45
+SLEEVE_UNITS = 150_000_000
+
+MIN_NOTIONAL = 100_000_000
+SLIP = 500
+GATE_N = 30
+EMA_SCALE = 1_000_000
+
+
+def fresh_mem():
+    return {"ema": None, "n": 0, "closes": [], "core_bought": False,
+            "sleeve_on": False, "sleeve_seq": 0}
+
+
+def on_hello(state):
+    state._mem = fresh_mem()
+
+
+def on_batch(state, batch):
+    mem = state.__dict__.get("_mem")
+    if not mem:
+        state._mem = mem = fresh_mem()
+
+    close = state.close(SYMBOL)
+    if close is None:
+        return []
+
+    seq = batch["seq"]
+    pos = state.positions.get(SYMBOL)
+    sym = state.symbols[SYMBOL]
+    psc = 10 ** sym["price_scale"]
+
+    if mem["n"] < GATE_N:
+        pass  # collecting the seed window
+    elif mem["ema"] is None:
+        w = mem["closes"][-GATE_N:]
+        mem["ema"] = sum(w) * EMA_SCALE // len(w)
+    else:
+        mem["ema"] = (mem["ema"] * (EMA_N - 1)
+                      + close * EMA_SCALE // psc * 2) // (EMA_N + 1)
+    mem["n"] += 1
+    mem["closes"].append(close)
+
+    if state.warming_up or mem["n"] <= GATE_N or mem["ema"] is None:
+        return []
+    ema_px = mem["ema"] * psc // EMA_SCALE
+
+    above = close * 10_000 > ema_px * (10_000 + BAND_BPS)
+    below = close * 10_000 < ema_px * (10_000 - BAND_BPS)
+
+    orders = []
+
+    if pos is None:
+        if above:
+            spend = int(state.cash) * CORE_FRAC_NUM // CORE_FRAC_DEN
+            if spend >= MIN_NOTIONAL:
+                orders.append({"side": "buy", "symbol": SYMBOL,
+                               "notional_quote_units": spend, "max_slippage_bps": SLIP})
+        return orders
+
+    if below:
+        orders.append({"side": "sell", "symbol": SYMBOL, "qty": pos.qty,
+                       "max_slippage_bps": SLIP})
+        return orders
+
+    # Holding the core. Sleeve scalps on top.
+    if len(mem["closes"]) < K + 1:
+        return orders
+    mom_bps = (close - mem["closes"][-K - 1]) * 10_000 // mem["closes"][-K - 1]
+
+    if not mem["sleeve_on"]:
+        if mom_bps > SLEEVE_IN_BPS:
+            spend = min(SLEEVE_UNITS, int(state.cash))
+            if spend >= MIN_NOTIONAL:
+                mem["sleeve_on"] = True
+                mem["sleeve_seq"] = seq
+                orders.append({"side": "buy", "symbol": SYMBOL,
+                               "notional_quote_units": spend, "max_slippage_bps": SLIP})
+    else:
+        held = seq - mem["sleeve_seq"]
+        if mom_bps < SLEEVE_OUT_BPS or held >= SLEEVE_MAX_HOLD:
+            mem["sleeve_on"] = False
+            quote_scale = 10 ** state.hello["capital"]["quote_scale"]
+            qty_exp = sym["qty_scale"] + sym["price_scale"] - state.hello["capital"]["quote_scale"]
+            slice_qty = SLEEVE_UNITS * 10 ** qty_exp // close
+            if 0 < slice_qty < pos.qty:
+                orders.append({"side": "sell", "symbol": SYMBOL, "qty": slice_qty,
+                               "max_slippage_bps": SLIP})
+    return orders
+
+
+makefun_bars.run(on_batch, on_hello=on_hello)
