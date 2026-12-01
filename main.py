@@ -40,6 +40,8 @@ EMA_SCALE = 1_000_000
 
 
 def fresh_mem():
+    # Per-run state: the EMA accumulator, the close history and the sleeve's
+    # position tracker. Everything resets on hello.
     return {"ema": None, "n": 0, "closes": [], "core_bought": False,
             "sleeve_on": False, "sleeve_seq": 0}
 
@@ -63,16 +65,20 @@ def on_batch(state, batch):
     psc = 10 ** sym["price_scale"]
 
     if mem["n"] < GATE_N:
-        pass  # collecting the seed window
+        pass  # collecting the seed window; no signal until it is full
     elif mem["ema"] is None:
+        # Seed the EMA with the mean of the gate window's closes.
         w = mem["closes"][-GATE_N:]
         mem["ema"] = sum(w) * EMA_SCALE // len(w)
     else:
+        # Standard EMA update, scaled by EMA_SCALE to stay in integers.
         mem["ema"] = (mem["ema"] * (EMA_N - 1)
                       + close * EMA_SCALE // psc * 2) // (EMA_N + 1)
     mem["n"] += 1
     mem["closes"].append(close)
 
+    # Warm-up guard: no orders until the gate window has filled and the
+    # EMA exists.
     if state.warming_up or mem["n"] <= GATE_N or mem["ema"] is None:
         return []
     ema_px = mem["ema"] * psc // EMA_SCALE
