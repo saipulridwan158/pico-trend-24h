@@ -100,6 +100,7 @@ def on_batch(state, batch):
     # Holding the core. Sleeve scalps on top.
     if len(mem["closes"]) < K + 1:
         return orders
+    # Momentum of the last K closes, in bps, drives the sleeve below.
     mom_bps = (close - mem["closes"][-K - 1]) * 10_000 // mem["closes"][-K - 1]
 
     if not mem["sleeve_on"]:
@@ -111,8 +112,8 @@ def on_batch(state, batch):
                 orders.append({"side": "buy", "symbol": SYMBOL,
                                "notional_quote_units": spend, "max_slippage_bps": SLIP})
     else:
-        held = seq - mem["sleeve_seq"]
-        if mom_bps < SLEEVE_OUT_BPS or held >= SLEEVE_MAX_HOLD:
+        held_bars = seq - mem["sleeve_seq"]
+        if mom_bps < SLEEVE_OUT_BPS or held_bars >= SLEEVE_MAX_HOLD:
             mem["sleeve_on"] = False
             quote_scale = 10 ** state.hello["capital"]["quote_scale"]
             qty_exp = sym["qty_scale"] + sym["price_scale"] - state.hello["capital"]["quote_scale"]
