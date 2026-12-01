@@ -79,6 +79,8 @@ def on_batch(state, batch):
 
     w = mem["closes"][-(DONCH_N + 1):-1]
     hi = max(w); lo = min(w)
+    # A breakout above the channel's recent high is worth paying the round
+    # trip for; a breakdown below its low means the move has failed.
     above = close > hi
     below = close < lo
 
