@@ -1,19 +1,18 @@
-"""Pico Trend Scalper — btc-race-4h-20261201-1000.
+"""Pico Trend 24h — btc-race-24h-20261201-1800.
 
 Two layers on one CBBTC position (caps allow one open position), integer math,
 no clock, no randomness.
 
-Core (trend, cheap): an EMA of 50 one-minute closes with a 35 bps band.
-  * buy CORE_FRAC of cash when the close rises 35 bps above the EMA,
-  * sell the whole position when the close falls 35 bps below it.
-  The band keeps round trips (each ~26 bps of fee, slippage and impact) rare,
-  and it exits on a real breakdown instead of holding a crash.
+Core (breakout, cheap): a 120-bar Donchian channel on one-minute closes.
+  * buy 85% of cash when the close makes a new 120-bar high,
+  * sell the whole position when it makes a new 120-bar low.
+  Breakouts on this window are the moves big enough to pay the ~26 bps round
+  trip, and the channel exit gets out on a real breakdown.
 
-Sleeve (scalp, guarded): while the core holds and cash is free, add 150 USDC
-after a 5-bar up-move above 5 bps and trim that same slice on a 30 bps
-down-move or after 45 bars. It costs a little (churn) but it is what carries
-the entry past the race's >= 20 trades guardrail, at a size whose impact is
-negligible.
+Sleeve (swing, guarded): while the core holds and cash is free, add 120 USDC
+after an 8-bar up-move above 5 bps and trim that slice after 110 bars or on a
+50 bps down-move. It is what carries the entry past the >= 20 trades
+guardrail, at a size whose impact is negligible.
 """
 import os
 import sys
@@ -24,14 +23,15 @@ import makefun_bars  # noqa: E402
 SYMBOL = "CBBTC"
 
 CORE_FRAC_NUM, CORE_FRAC_DEN = 85, 100
-EMA_N = 50
-BAND_BPS = 35
+EMA_N = 35
+BAND_BPS = 50
+DONCH_N = 120
 
-K = 5
+K = 8
 SLEEVE_IN_BPS = 5
-SLEEVE_OUT_BPS = -30
-SLEEVE_MAX_HOLD = 45
-SLEEVE_UNITS = 150_000_000
+SLEEVE_OUT_BPS = -50
+SLEEVE_MAX_HOLD = 110
+SLEEVE_UNITS = 120_000_000
 
 MIN_NOTIONAL = 100_000_000
 SLIP = 500
@@ -77,8 +77,10 @@ def on_batch(state, batch):
         return []
     ema_px = mem["ema"] * psc // EMA_SCALE
 
-    above = close * 10_000 > ema_px * (10_000 + BAND_BPS)
-    below = close * 10_000 < ema_px * (10_000 - BAND_BPS)
+    w = mem["closes"][-(DONCH_N + 1):-1]
+    hi = max(w); lo = min(w)
+    above = close > hi
+    below = close < lo
 
     orders = []
 
