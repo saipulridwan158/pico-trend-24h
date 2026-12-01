@@ -1,4 +1,4 @@
-"""Pico Trend 24h — btc-race-24h-20261201-1800.
+"""Pico Trend 24h — btc-race-24h-20261201-1800 entry.
 
 Two layers on one CBBTC position (caps allow one open position), integer math,
 no clock, no randomness.
@@ -77,6 +77,8 @@ def on_batch(state, batch):
         return []
     ema_px = mem["ema"] * psc // EMA_SCALE
 
+    # The trading window: the highest high and lowest low of the last
+    # DONCH_N closes before this one.
     w = mem["closes"][-(DONCH_N + 1):-1]
     hi = max(w); lo = min(w)
     # A breakout above the channel's recent high is worth paying the round
@@ -87,6 +89,7 @@ def on_batch(state, batch):
     orders = []
 
     if pos is None:
+        # Flat: enter on an upside breakout with the core's cash fraction.
         if above:
             spend = int(state.cash) * CORE_FRAC_NUM // CORE_FRAC_DEN
             if spend >= MIN_NOTIONAL:
@@ -95,17 +98,19 @@ def on_batch(state, batch):
         return orders
 
     if below:
+        # Breakdown: the trend is gone, hand the whole position back.
         orders.append({"side": "sell", "symbol": SYMBOL, "qty": pos.qty,
                        "max_slippage_bps": SLIP})
         return orders
 
-    # Holding the core. Sleeve scalps on top.
+    # Holding the core. Sleeve swings on top with the spare cash.
     if len(mem["closes"]) < K + 1:
         return orders
     # Momentum of the last K closes, in bps, drives the sleeve below.
     mom_bps = (close - mem["closes"][-K - 1]) * 10_000 // mem["closes"][-K - 1]
 
     if not mem["sleeve_on"]:
+        # A short up-move while the core holds: add the sleeve slice.
         if mom_bps > SLEEVE_IN_BPS:
             spend = min(SLEEVE_UNITS, int(state.cash))
             if spend >= MIN_NOTIONAL:
@@ -115,9 +120,9 @@ def on_batch(state, batch):
                                "notional_quote_units": spend, "max_slippage_bps": SLIP})
     else:
         held_bars = seq - mem["sleeve_seq"]
+        # Trim the slice on a real down-move or once it has had its run.
         if mom_bps < SLEEVE_OUT_BPS or held_bars >= SLEEVE_MAX_HOLD:
             mem["sleeve_on"] = False
-            quote_scale = 10 ** state.hello["capital"]["quote_scale"]
             qty_exp = sym["qty_scale"] + sym["price_scale"] - state.hello["capital"]["quote_scale"]
             slice_qty = SLEEVE_UNITS * 10 ** qty_exp // close
             if 0 < slice_qty < pos.qty:
